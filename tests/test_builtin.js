@@ -1242,6 +1242,22 @@ function test_line_column_numbers()
     eval_error('var a;\n 1 + (a @+= poisoned_number);', Error, 1);
 }
 
+function test_global_data_descriptor()
+{
+    for (const key of ["globalDescriptorTest", "731"]) {
+        Object.defineProperty(globalThis, key, { get() { return 1; }, configurable: true });
+        Object.defineProperty(globalThis, key, { value: 2 });
+        assert(Object.getOwnPropertyDescriptor(globalThis, key).writable, false);
+        assert(Reflect.set(globalThis, key, 3), false);
+        Object.defineProperty(globalThis, key, { writable: true });
+        assert(Reflect.set(globalThis, key, 3), true);
+        assert(globalThis[key], 3);
+        delete globalThis[key];
+    }
+}
+
+test_global_data_descriptor();
+
 test();
 test_function();
 test_enum();

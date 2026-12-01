@@ -345,6 +345,7 @@ static inline JSValue __JS_NewShortBigInt(JSContext *ctx, int64_t d)
 #define JS_EVAL_TYPE_INDIRECT (3 << 0) /* indirect call (internal use) */
 #define JS_EVAL_TYPE_MASK     (3 << 0)
 
+#define JS_EVAL_FLAG_STRIP    (1 << 4) /* omit debug information and source for this eval */
 #define JS_EVAL_FLAG_STRICT   (1 << 3) /* force 'strict' mode */
 /* compile but do not run. The result is an object with a
    JS_TAG_FUNCTION_BYTECODE or JS_TAG_MODULE tag. It can be executed
@@ -1035,6 +1036,10 @@ typedef JSValue JSJobFunc(JSContext *ctx, int argc, JSValueConst *argv);
 int JS_EnqueueJob(JSContext *ctx, JSJobFunc *job_func, int argc, JSValueConst *argv);
 
 JS_BOOL JS_IsJobPending(JSRuntime *rt);
+/* Discard the jobs of a closing host context and release their realm references. */
+void JS_CancelPendingJobs(JSContext *ctx);
+/* Borrow the next job's realm until the queue changes. */
+JSContext *JS_PeekPendingJobContext(JSRuntime *rt);
 int JS_ExecutePendingJob(JSRuntime *rt, JSContext **pctx);
 
 /* Object Writer/Reader (currently only used to handle precompiled code) */
@@ -1106,6 +1111,9 @@ typedef union JSCFunctionType {
 JSValue JS_NewCFunction2(JSContext *ctx, JSCFunction *func,
                          const char *name,
                          int length, JSCFunctionEnum cproto, int magic);
+typedef void JSCFunctionFinalizer(void *opaque);
+int JS_SetCFunctionFinalizer(JSContext *ctx, JSValueConst func_obj,
+                             JSCFunctionFinalizer *finalizer, void *opaque);
 JSValue JS_NewCFunctionData(JSContext *ctx, JSCFunctionData *func,
                             int length, int magic, int data_len,
                             JSValueConst *data);
@@ -1278,6 +1286,47 @@ void JS_PrintValueRT(JSRuntime *rt, JSPrintValueWrite *write_func, void *write_o
                      JSValueConst val, const JSPrintValueOptions *options);
 void JS_PrintValue(JSContext *ctx, JSPrintValueWrite *write_func, void *write_opaque,
                    JSValueConst val, const JSPrintValueOptions *options);
+
+#ifdef CONFIG_DEBUGGER
+typedef JS_BOOL JSDebuggerCheckLineNoF(JSContext *ctx, JSAtom file_name, uint32_t line_no, const uint8_t *pc);
+
+void JS_SetBreakpointHandler(JSContext *ctx, JSDebuggerCheckLineNoF* line_hit_handler);
+void JS_SetDebuggerMode(JSContext *ctx, int onoff);
+
+uint32_t js_debugger_stack_depth(JSContext *ctx);
+JSValue  js_debugger_build_backtrace(JSContext *ctx, const uint8_t *cur_pc);
+JSValue  js_debugger_closure_variables(JSContext *ctx, int stack_index);
+JSValue  js_debugger_local_variables(JSContext *ctx, int stack_index);
+
+void *js_debugger_get_object_id(JSValue val);
+#endif
+
+/* Additional embedding operations. The array view is borrowed until mutation. */
+JSAtom JS_DupAtomRT(JSRuntime *rt, JSAtom atom);
+JSAtom JS_NewAtomLenRT(JSRuntime *rt, const char *str, int len);
+JSAtom JS_NewAtomSymbolLenRT(JSRuntime *rt, const char *str, int len);
+const char *JS_AtomGetStr(JSContext *ctx, char *buf, int size, JSAtom atom);
+const char *JS_AtomGetStrRT(JSRuntime *rt, char *buf, int size, JSAtom atom);
+JS_BOOL JS_AtomIsArrayIndex(JSContext *ctx, uint32_t *index, JSAtom atom);
+JS_BOOL JS_AtomIsSymbol(JSContext *ctx, JSAtom atom);
+JSValue JS_GetClassName(JSContext *ctx, JSClassID id);
+JSValue JS_GetUserClassName(JSContext *ctx, JSValueConst obj);
+JS_BOOL JS_IsObjectPlain(JSContext *ctx, JSValueConst obj);
+JS_BOOL JS_IsDate(JSContext *ctx, JSValueConst obj, double *msec);
+JSValue JS_GetPrototypeOfDate(JSContext *ctx);
+JSValue JS_NewFastArray(JSContext *ctx, int argc, JSValueConst *argv);
+JS_BOOL JS_GetFastArray(JSContext *ctx, JSValueConst obj, JSValue **items, uint32_t *count);
+int JS_GetPropertyLength(JSContext *ctx, int64_t *length, JSValueConst obj);
+int JS_CopyDataProperties(JSContext *ctx, JSValueConst target, JSValueConst source,
+                          JSValueConst excluded, JS_BOOL setprop);
+#define js_free_prop_enum JS_FreePropertyEnum
+#define JS_ThisTimeValue JS_ThisDateValue
+JSValue JS_GetModuleExportItem(JSContext *ctx, JSModuleDef *m, JSAtom local_name);
+JSValue JS_GetModuleExportItemStr(JSContext *ctx, JSModuleDef *m, const char *local_name);
+JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t size, int flags,
+                       size_t *remaining);
+JSValue JS_Eval2(JSContext *ctx, const char *input, size_t len, const char *filename,
+                 int flags, int first_line);
 
 #undef js_unlikely
 #undef js_force_inline

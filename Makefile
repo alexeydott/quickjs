@@ -173,6 +173,12 @@ ifdef CONFIG_TEMPORAL_INTL
 DEFINES+=-DCONFIG_TEMPORAL_INTL
 endif
 
+ifdef CONFIG_JSX
+DEFINES+=-DCONFIG_JSX
+endif
+ifdef CONFIG_DEBUGGER
+DEFINES+=-DCONFIG_DEBUGGER
+endif
 CFLAGS+=$(DEFINES)
 CFLAGS_DEBUG=$(CFLAGS) -O0
 CFLAGS_SMALL=$(CFLAGS) -Os
@@ -466,7 +472,14 @@ ifdef CONFIG_SHARED_LIBS
 test: tests/bjson.so examples/point.so
 endif
 
-test: qjs$(EXE)
+$(OBJDIR)/test_embed$(EXE): tests/test_embed.c $(QJS_LIB_OBJS)
+	$(CC) $(CFLAGS) $(LDFLAGS) -I. -o $@ $^ $(LIBS)
+
+test: qjs$(EXE) $(OBJDIR)/test_embed$(EXE)
+	$(WINE) ./$(OBJDIR)/test_embed$(EXE)
+ifdef CONFIG_JSX
+	$(WINE) ./qjs$(EXE) tests/test_jsx.js
+endif
 	$(WINE) ./qjs$(EXE) tests/test_closure.js
 	$(WINE) ./qjs$(EXE) tests/test_language.js
 	$(WINE) ./qjs$(EXE) --std tests/test_builtin.js
@@ -501,7 +514,7 @@ test2-bootstrap:
 	(cd test262 && git fetch && git reset --hard $(TEST262_COMMIT) && patch -p1 < ../tests/test262.patch && cd ..)
 endif
 
-ifeq ($(wildcard test262o/tests.txt),)
+ifeq ($(wildcard test262o/test/suite/ch06),)
 test2o test2o-update:
 	@echo test262o tests not installed
 else
