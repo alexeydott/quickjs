@@ -368,6 +368,11 @@ struct JSRuntime {
     BOOL in_out_of_memory : 8;
 
     struct JSStackFrame *current_stack_frame;
+#ifdef CONFIG_DEBUGGER
+    struct JSDebuggerStop *debugger_stop;
+    uint64_t debugger_last_frame_id;
+    uint32_t debugger_inspection_depth;
+#endif
 
     JSInterruptHandler *interrupt_handler;
     void *interrupt_opaque;
@@ -400,6 +405,10 @@ struct JSRuntime {
     int shape_hash_count; /* number of hashed shapes */
     JSShape **shape_hash;
     void *user_opaque;
+#ifdef CONFIG_DEBUGGER
+    uint64_t debugger_source_counter;
+    uint64_t debugger_generation_counter;
+#endif
 };
 
 struct JSClass {
@@ -419,6 +428,8 @@ struct JSClass {
 typedef struct JSStackFrame {
 #ifdef CONFIG_DEBUGGER
     JSValueConst debug_this;
+    const uint8_t *debug_pc; /* instruction beginning, when tracking is enabled */
+    uint64_t debug_frame_id;
 #endif
     struct JSStackFrame *prev_frame; /* NULL if first stack frame */
     JSValue cur_func; /* current function, JS_UNDEFINED if the frame is detached */
@@ -433,6 +444,14 @@ typedef struct JSStackFrame {
        the function is running. */
     JSValue *cur_sp;
 } JSStackFrame;
+
+#ifdef CONFIG_DEBUGGER
+typedef struct JSDebuggerStop {
+    JSContext *ctx;
+    JSStackFrame *frame;
+    struct JSDebuggerStop *prev;
+} JSDebuggerStop;
+#endif
 
 typedef enum {
     JS_GC_OBJ_TYPE_JS_OBJECT,
@@ -596,6 +615,9 @@ struct JSContext {
 #ifdef CONFIG_DEBUGGER
     BOOL debugger_enabled;
     JSDebuggerCheckLineNoF *debugger_check_line_no;
+    JSDebuggerSourceF *debugger_source;
+    JSDebuggerPositionF *debugger_position;
+    uint64_t debugger_generation;
 #endif
 };
 
@@ -743,6 +765,7 @@ typedef struct JSFunctionBytecode {
 #ifdef CONFIG_DEBUGGER
     uint8_t debug_lines : 1;
 #endif
+    uint8_t debug_points : 1;
     uint8_t read_only_bytecode : 1;
     uint8_t is_direct_or_indirect_eval : 1; /* used by JS_GetScriptOrModuleName() */
     /* XXX: 10 bits available */
@@ -760,11 +783,16 @@ typedef struct JSFunctionBytecode {
     JSValue *cpool; /* constant pool (self pointer) */
     int cpool_count;
     int closure_var_count;
+#ifdef CONFIG_DEBUGGER
+    uint64_t debug_source_id;
+    uint64_t debug_source_generation;
+#endif
     struct {
         /* debug info, move to separate structure to save memory? */
         JSAtom filename;
         int source_len; 
         int pc2line_len;
+        int legacy_prologue_skip;
         uint8_t *pc2line_buf;
         char *source;
     } debug;
@@ -18376,6 +18404,9 @@ static JSValue js_call_c_function(JSContext *ctx, JSValueConst func_obj,
     ctx = p->u.cfunc.realm; /* change the current realm */
     sf->js_mode = 0;
     sf->cur_func = (JSValue)func_obj;
+#ifdef CONFIG_DEBUGGER
+    sf->debug_frame_id = ++rt->debugger_last_frame_id;
+#endif
     sf->arg_count = argc;
     arg_buf = argv;
 
@@ -18545,6 +18576,29 @@ static void js_debugger_line(JSContext *ctx, JSFunctionBytecode *b,
         ctx->debugger_check_line_no(ctx, b->debug.filename, line, pc + 1);
     }
 }
+
+static inline void js_debugger_dispatch(JSContext *ctx, JSFunctionBytecode *b,
+                                        JSStackFrame *sf, const uint8_t *pc,
+                                        int *last_line)
+{
+    sf->debug_pc = pc;
+    if (b->debug_lines && ctx->debugger_check_line_no && !ctx->rt->debugger_inspection_depth &&
+        pc - b->byte_code_buf >= b->debug.legacy_prologue_skip &&
+        *pc != OP_debug_point && *pc != OP_debug_break && *pc != OP_debug_scope) {
+        js_debugger_line(ctx, b, pc, last_line);
+    }
+}
+
+static void js_debugger_position(JSContext *ctx, JSFunctionBytecode *b,
+                                 JSStackFrame *sf, const uint8_t *pc, uint32_t kind)
+{
+    JSRuntime *rt = ctx->rt;
+    JSDebuggerStop stop = { ctx, sf, rt->debugger_stop };
+    rt->debugger_stop = &stop;
+    ctx->debugger_position(ctx, b->debug_source_id, b->debug.filename,
+                           get_u32(pc), get_u32(pc + 4), kind, pc);
+    rt->debugger_stop = stop.prev;
+}
 #endif
 
 /* argv[] is modified if (flags & JS_CALL_FLAG_COPY_ARGV) = 0. */
@@ -18565,8 +18619,9 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 
 #ifdef CONFIG_DEBUGGER
     int debug_line = -1;
-#define NEXT_OPCODE() (unlikely(b->debug_lines && ctx->debugger_check_line_no) ? \
-    (js_debugger_line(ctx, b, pc, &debug_line), *pc++) : *pc++)
+#define NEXT_OPCODE() (unlikely((b->debug_lines && ctx->debugger_check_line_no) || \
+                                (b->debug_points && ctx->debugger_position)) ? \
+    (js_debugger_dispatch(ctx, b, sf, pc, &debug_line), *pc++) : *pc++)
 #else
 #define NEXT_OPCODE() (*pc++)
 #endif
@@ -18653,6 +18708,10 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
     arg_buf = argv;
     sf->arg_count = argc;
     sf->cur_func = (JSValue)func_obj;
+#ifdef CONFIG_DEBUGGER
+    sf->debug_frame_id = ++rt->debugger_last_frame_id;
+    sf->debug_pc = NULL;
+#endif
     var_refs = p->u.func.var_refs;
 
     local_buf = alloca(alloca_size);
@@ -18678,6 +18737,9 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         sf->var_refs[i] = NULL;
     sp = stack_buf;
     pc = b->byte_code_buf;
+#ifdef CONFIG_DEBUGGER
+    sf->cur_pc = pc;
+#endif
     sf->prev_frame = rt->current_stack_frame;
     rt->current_stack_frame = sf;
     ctx = b->realm; /* set the current realm */
@@ -21545,6 +21607,21 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
             ret_val = JS_NewInt32(ctx, FUNC_RET_INITIAL_YIELD);
             goto done_generator;
 
+        CASE(OP_debug_scope):
+            pc += 2;
+            BREAK;
+        CASE(OP_debug_point):
+        CASE(OP_debug_break):
+#ifdef CONFIG_DEBUGGER
+            if (ctx->debugger_enabled && b->debug_source_id &&
+                ctx->debugger_position && !rt->debugger_inspection_depth) {
+                uint32_t kind = opcode == OP_debug_break ?
+                    JS_DEBUGGER_STATEMENT : JS_DEBUGGER_POINT;
+                js_debugger_position(ctx, b, sf, pc, kind);
+            }
+#endif
+            pc += 8;
+            BREAK;
         CASE(OP_nop):
             BREAK;
         CASE(OP_is_undefined_or_null):
@@ -21852,6 +21929,9 @@ static JSAsyncFunctionState *async_func_init(JSContext *ctx,
     sf = &s->frame;
     sf->js_mode = b->js_mode | JS_MODE_ASYNC;
     sf->cur_pc = b->byte_code_buf;
+#ifdef CONFIG_DEBUGGER
+    sf->debug_frame_id = ++ctx->rt->debugger_last_frame_id;
+#endif
     sf->arg_buf = (JSValue *)(s + 1);
     sf->cur_func = JS_DupValue(ctx, func_obj);
     s->this_val = JS_DupValue(ctx, this_obj);
@@ -22958,6 +23038,11 @@ typedef struct JSFunctionDef {
     BOOL has_parameter_expressions; /* if true, an argument scope is created */
     BOOL has_use_strict; /* to reject directive in special cases */
     BOOL has_eval_call; /* true if the function contains a call to eval() */
+#ifdef CONFIG_DEBUGGER
+    int debug_scope_level; /* last parser scope emitted in bytecode */
+    BOOL legacy_has_prologue;
+    int legacy_prologue_skip;
+#endif
     BOOL has_arguments_binding; /* true if the 'arguments' binding is
                                    available in the function */
     BOOL has_this_binding; /* true if the 'this' and new.target binding are
@@ -23096,6 +23181,10 @@ typedef struct JSParseState {
     BOOL ext_json; /* JSON parsing: true if accepting JSON superset */
     int line_offset;
     GetLineColCache get_line_col_cache;
+#ifdef CONFIG_DEBUGGER
+    const uint8_t *debug_source_pos;
+    uint32_t debug_source_line, debug_source_column;
+#endif
 } JSParseState;
 
 typedef struct JSOpCode {
@@ -24826,14 +24915,83 @@ static void emit_source_pos(JSParseState *s, const uint8_t *source_ptr)
     }
 }
 
+#ifdef CONFIG_DEBUGGER
+static BOOL debugger_records_points(JSParseState *s)
+{
+    JSContext *ctx = s->ctx;
+    return ctx->debugger_enabled && (ctx->debugger_source || ctx->debugger_position) &&
+           !ctx->rt->debugger_inspection_depth && !s->cur_func->strip_debug;
+}
+#endif
+
 static void emit_op(JSParseState *s, uint8_t val)
 {
     JSFunctionDef *fd = s->cur_func;
     DynBuf *bc = &fd->byte_code;
 
+#ifdef CONFIG_DEBUGGER
+    if (fd->debug_scope_level != fd->scope_level && debugger_records_points(s)) {
+        dbuf_putc(bc, OP_debug_scope);
+        dbuf_put_u16(bc, fd->scope_level - ARG_SCOPE_END);
+        fd->debug_scope_level = fd->scope_level;
+    }
+#endif
     fd->last_opcode_pos = bc->size;
     dbuf_putc(bc, val);
 }
+
+#ifdef CONFIG_DEBUGGER
+static void emit_debug_point(JSParseState *s, const uint8_t *ptr, int opcode)
+{
+    const uint8_t *p;
+    uint32_t line, column;
+
+    if (!debugger_records_points(s))
+        return;
+    p = s->debug_source_pos;
+    if (!p || ptr < p) {
+        p = s->buf_start;
+        line = (uint32_t)s->line_offset + 1;
+        column = 1;
+    } else {
+        line = s->debug_source_line;
+        column = s->debug_source_column;
+    }
+    while (p < ptr) {
+        int c = *p++;
+        if (c >= 0x80) {
+            const uint8_t *next;
+            int decoded = unicode_from_utf8(p - 1, min_int(ptr - p + 1, UTF8_CHAR_LEN_MAX),
+                                            &next);
+            if (decoded >= 0) {
+                c = decoded;
+                p = next;
+            }
+        }
+        if (c == '\r') {
+            line++;
+            column = 1;
+        } else if (c == '\n') {
+            if (p == s->buf_start + 1 || p[-2] != '\r')
+                line++;
+            column = 1;
+        } else if (c == CP_LS || c == CP_PS) {
+            line++;
+            column = 1;
+        } else {
+            column += c > 0xffff ? 2 : 1;
+        }
+    }
+    s->debug_source_pos = ptr;
+    s->debug_source_line = line;
+    s->debug_source_column = column;
+    emit_op(s, opcode);
+    emit_u32(s, line);
+    emit_u32(s, column);
+}
+#else
+#define emit_debug_point(s, ptr, opcode) ((void)(ptr))
+#endif
 
 static void emit_atom(JSParseState *s, JSAtom name)
 {
@@ -30250,6 +30408,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 goto fail;
             }
             op_token_ptr = s->token.ptr;
+            emit_debug_point(s, op_token_ptr, OP_debug_point);
             if (next_token(s))
                 goto fail;
             if (s->token.val != ';' && s->token.val != '}' && !s->got_lf) {
@@ -30269,6 +30428,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
         {
             const uint8_t *op_token_ptr;
             op_token_ptr = s->token.ptr;
+            emit_debug_point(s, op_token_ptr, OP_debug_point);
             if (next_token(s))
                 goto fail;
             if (s->got_lf) {
@@ -30286,6 +30446,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
     case TOK_AWAIT:
         /* Check for 'await using' declaration */
         {
+            const uint8_t *declaration_pos = s->token.ptr;
             int ret = check_await_using(s);
             if (ret < 0)
                 goto fail;
@@ -30294,6 +30455,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                     js_parse_error(s, "using declaration is not allowed in this context");
                     goto fail;
                 }
+                emit_debug_point(s, declaration_pos, OP_debug_point);
                 s->cur_func->has_await = TRUE;
                 if (next_token(s)) /* skip 'using' */
                     goto fail;
@@ -30314,6 +30476,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
         }
         /* fall thru */
     case TOK_VAR:
+        emit_debug_point(s, s->token.ptr, OP_debug_point);
         if (next_token(s))
             goto fail;
         if (js_parse_var(s, TRUE, tok, FALSE, FALSE))
@@ -30324,6 +30487,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
     case TOK_IF:
         {
             int label1, label2, mask;
+            emit_debug_point(s, s->token.ptr, OP_debug_point);
             if (next_token(s))
                 goto fail;
             /* create a new scope for `let f;if(1) function f(){}` */
@@ -30358,6 +30522,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
         break;
     case TOK_WHILE:
         {
+            const uint8_t *loop_pos = s->token.ptr;
             int label_cont, label_break;
             BlockEnv break_entry;
 
@@ -30373,6 +30538,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             set_eval_ret_undefined(s);
 
             emit_label(s, label_cont);
+            emit_debug_point(s, loop_pos, OP_debug_point);
             if (js_parse_expr_paren(s))
                 goto fail;
             emit_goto(s, OP_if_false, label_break);
@@ -30388,6 +30554,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
         break;
     case TOK_DO:
         {
+            const uint8_t *loop_pos = s->token.ptr;
             int label_cont, label_break, label1;
             BlockEnv break_entry;
 
@@ -30402,6 +30569,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 goto fail;
 
             emit_label(s, label1);
+            emit_debug_point(s, loop_pos, OP_debug_point);
 
             set_eval_ret_undefined(s);
 
@@ -30433,6 +30601,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             int tok, bits;
             BOOL is_async;
 
+            emit_debug_point(s, s->token.ptr, OP_debug_point);
             if (next_token(s))
                 goto fail;
 
@@ -30592,6 +30761,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             int is_cont = s->token.val - TOK_BREAK;
             int label;
 
+            emit_debug_point(s, s->token.ptr, OP_debug_point);
             if (next_token(s))
                 goto fail;
             if (!s->got_lf && s->token.val == TOK_IDENT && !s->token.u.ident.is_reserved)
@@ -30614,6 +30784,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             int default_label_pos;
             BlockEnv break_entry;
 
+            emit_debug_point(s, s->token.ptr, OP_debug_point);
             if (next_token(s))
                 goto fail;
 
@@ -30713,6 +30884,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             JSAtom name;
             BlockEnv block_env;
 
+            emit_debug_point(s, s->token.ptr, OP_debug_point);
             if (next_token(s))
                 goto fail;
             label_catch = new_label(s);
@@ -30877,6 +31049,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
         } else {
             int with_idx;
 
+            emit_debug_point(s, s->token.ptr, OP_debug_point);
             if (next_token(s))
                 goto fail;
 
@@ -30950,6 +31123,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
                 js_parse_error(s, "using declaration is not allowed at the top level of a script");
                 goto fail;
             }
+            emit_debug_point(s, s->token.ptr, OP_debug_point);
             if (next_token(s))
                 goto fail;
             if (js_parse_var(s, PF_IN_ACCEPTED, TOK_USING, /*export_flag*/FALSE, FALSE))
@@ -30965,12 +31139,13 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
             js_parse_error(s, "class declarations can't appear in single-statement context");
             goto fail;
         }
+        emit_debug_point(s, s->token.ptr, OP_debug_point);
         if (js_parse_class(s, FALSE, JS_PARSE_EXPORT_NONE))
             return -1;
         break;
 
     case TOK_DEBUGGER:
-        /* currently no debugger, so just skip the keyword */
+        emit_debug_point(s, s->token.ptr, OP_debug_break);
         if (next_token(s))
             goto fail;
         if (js_parse_expect_semi(s))
@@ -30985,6 +31160,7 @@ static __exception int js_parse_statement_or_decl(JSParseState *s,
 
     default:
     hasexpr:
+        emit_debug_point(s, s->token.ptr, OP_debug_point);
         emit_source_pos(s, s->token.ptr);
         if (js_parse_expr(s))
             goto fail;
@@ -33136,12 +33312,14 @@ static __exception int js_parse_export(JSParseState *s)
     int first_export, idx, i, tok;
     BOOL has_string_binding;
     JSExportEntry *me;
+    const uint8_t *export_pos = s->token.ptr;
 
     if (next_token(s))
         return -1;
 
     tok = s->token.val;
     if (tok == TOK_CLASS) {
+        emit_debug_point(s, export_pos, OP_debug_point);
         return js_parse_class(s, FALSE, JS_PARSE_EXPORT_NAMED);
     } else if (tok == TOK_FUNCTION ||
                (token_is_pseudo_keyword(s, JS_ATOM_async) &&
@@ -33273,6 +33451,7 @@ static __exception int js_parse_export(JSParseState *s)
         break;
     case TOK_DEFAULT:
         if (s->token.val == TOK_CLASS) {
+            emit_debug_point(s, export_pos, OP_debug_point);
             return js_parse_class(s, FALSE, JS_PARSE_EXPORT_DEFAULT);
         } else if (s->token.val == TOK_FUNCTION ||
                    (token_is_pseudo_keyword(s, JS_ATOM_async) &&
@@ -33282,6 +33461,7 @@ static __exception int js_parse_export(JSParseState *s)
                                            s->token.ptr,
                                            JS_PARSE_EXPORT_DEFAULT, NULL);
         } else {
+            emit_debug_point(s, export_pos, OP_debug_point);
             if (js_parse_assign_expr(s))
                 return -1;
         }
@@ -33304,6 +33484,7 @@ static __exception int js_parse_export(JSParseState *s)
     case TOK_VAR:
     case TOK_LET:
     case TOK_CONST:
+        emit_debug_point(s, export_pos, OP_debug_point);
         return js_parse_var(s, TRUE, tok, TRUE, FALSE);
     default:
         return js_parse_error(s, "invalid export syntax");
@@ -33571,6 +33752,9 @@ static JSFunctionDef *js_new_function_def(JSContext *ctx,
     fd->scopes[0].first = -1;
     fd->scopes[0].parent = -1;
     fd->scope_level = 0;  /* 0: var/arg scope */
+#ifdef CONFIG_DEBUGGER
+    fd->debug_scope_level = INT_MIN;
+#endif
     fd->scope_first = -1;
     fd->body_scope = -1;
 
@@ -33865,6 +34049,9 @@ static void dump_byte_code(JSContext *ctx, int pass,
             break;
         case OP_FMT_u32:
             printf(" %u", get_u32(tab + pos));
+            break;
+        case OP_FMT_u32_u32:
+            printf(" %u,%u", get_u32(tab + pos), get_u32(tab + pos + 4));
             break;
 #if SHORT_OPCODES
         case OP_FMT_label8:
@@ -34392,6 +34579,17 @@ static inline __exception int capture_var(JSFunctionDef *s, JSVarDef *vd)
     return 0;
 }
 
+#ifdef CONFIG_DEBUGGER
+static void keep_legacy_prologue(JSFunctionDef *s, int var_idx)
+{
+    if (var_idx == s->this_var_idx || var_idx == s->new_target_var_idx ||
+        var_idx == s->home_object_var_idx || var_idx == s->this_active_func_var_idx ||
+        var_idx == s->arguments_var_idx || var_idx == s->arguments_arg_idx ||
+        var_idx == s->func_var_idx)
+        s->legacy_has_prologue = TRUE;
+}
+#endif
+
 /* return the position of the next opcode or -1 if error */
 static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
                              JSAtom var_name, int scope_level, int op,
@@ -34474,6 +34672,9 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
         }
     }
     if (var_idx >= 0) {
+#ifdef CONFIG_DEBUGGER
+        keep_legacy_prologue(s, var_idx);
+#endif
         if ((op == OP_scope_put_var || op == OP_scope_make_ref) &&
             !(var_idx & ARGUMENT_VAR_OFFSET) &&
             s->vars[var_idx].is_const) {
@@ -34688,6 +34889,11 @@ static int resolve_scope_var(JSContext *ctx, JSFunctionDef *s,
         if (fd->is_eval)
             break; /* it it necessarily the top level function */
     }
+
+#ifdef CONFIG_DEBUGGER
+    if (var_idx >= 0)
+        keep_legacy_prologue(fd, var_idx);
+#endif
 
     /* check direct eval scope (in the closure of the eval function
        which is necessarily at the top level) */
@@ -35214,6 +35420,13 @@ static __exception int add_eval_variables(JSContext *ctx, JSFunctionDef *s)
         fd = fd->parent;
         if (!fd)
             break;
+#ifdef CONFIG_DEBUGGER
+        if (s->has_eval_call &&
+            ((!has_this_binding && fd->has_this_binding) ||
+             (!has_arguments_binding && fd->has_arguments_binding) ||
+             (fd->is_func_expr && fd->func_name != JS_ATOM_NULL)))
+            fd->legacy_has_prologue = TRUE;
+#endif
         /* add 'this' if it was not previously added */
         if (!has_this_binding && fd->has_this_binding) {
             if (fd->this_var_idx < 0) {
@@ -35264,7 +35477,6 @@ static __exception int add_eval_variables(JSContext *ctx, JSFunctionDef *s)
         is_arg_scope = (scope_idx == ARG_SCOPE_END);
         if (!is_arg_scope) {
             /* add unscoped variables */
-            /* XXX: propagate is_const and var_kind too ? */
             for(i = 0; i < fd->arg_count; i++) {
                 vd = &fd->args[i];
                 if (vd->var_name != JS_ATOM_NULL) {
@@ -35285,8 +35497,8 @@ static __exception int add_eval_variables(JSContext *ctx, JSFunctionDef *s)
                     if (capture_var(fd, vd))
                         return -1;
                     if (get_closure_var(ctx, s, fd,
-                                        JS_CLOSURE_LOCAL, i, vd->var_name, FALSE,
-                                        vd->is_lexical, JS_VAR_NORMAL) < 0)
+                                        JS_CLOSURE_LOCAL, i, vd->var_name, vd->is_const,
+                                        vd->is_lexical, vd->var_kind) < 0)
                         return -1;
                 }
             }
@@ -35298,8 +35510,8 @@ static __exception int add_eval_variables(JSContext *ctx, JSFunctionDef *s)
                     if (capture_var(fd, vd))
                         return -1;
                     if (get_closure_var(ctx, s, fd,
-                                        JS_CLOSURE_LOCAL, i, vd->var_name, FALSE,
-                                        vd->is_lexical, JS_VAR_NORMAL) < 0)
+                                        JS_CLOSURE_LOCAL, i, vd->var_name, vd->is_const,
+                                        vd->is_lexical, vd->var_kind) < 0)
                         return -1;
                 }
             }
@@ -35380,7 +35592,8 @@ static __exception int add_closure_variables(JSContext *ctx, JSFunctionDef *s,
         /* Add local non lexical variables */
         for(i = 0; i < b->var_count; i++) {
             vd = &b->vardefs[b->arg_count + i];
-            if (!vd->has_scope && vd->var_name != JS_ATOM__ret_) {
+            if (!vd->has_scope && vd->var_name != JS_ATOM__ret_ &&
+                vd->var_name != JS_ATOM_NULL) {
                 JSClosureVar *cv = &s->closure_var[s->closure_var_count++];
                 set_closure_from_var(ctx, cv, vd, i);
             }
@@ -35680,8 +35893,21 @@ static void instantiate_hoisted_definitions(JSContext *ctx, JSFunctionDef *s, Dy
     s->global_var_size = 0;
 }
 
+/* Like source positions, lexical scope changes can apply after dead code. */
+static uint16_t resolve_debug_scope(JSFunctionDef *s, uint16_t scope)
+{
+    int scope_level = scope + ARG_SCOPE_END;
+    return scope_level >= 0 ? s->scopes[scope_level].first - ARG_SCOPE_END : 0;
+}
+
+static void put_debug_scope(DynBuf *bc, uint16_t scope)
+{
+    dbuf_putc(bc, OP_debug_scope);
+    dbuf_put_u16(bc, scope);
+}
+
 static int skip_dead_code(JSFunctionDef *s, const uint8_t *bc_buf, int bc_len,
-                          int pos, int *linep)
+                          int pos, int *linep, int *scopep)
 {
     int op, len, label;
 
@@ -35690,6 +35916,8 @@ static int skip_dead_code(JSFunctionDef *s, const uint8_t *bc_buf, int bc_len,
         len = opcode_info[op].size;
         if (op == OP_line_num) {
             *linep = get_u32(bc_buf + pos + 1);
+        } else if (op == OP_debug_scope) {
+            *scopep = get_u16(bc_buf + pos + 1);
         } else
         if (op == OP_label) {
             label = get_u32(bc_buf + pos + 1);
@@ -35814,6 +36042,10 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
             line_num = get_u32(bc_buf + pos + 1);
             s->line_number_size++;
             goto no_change;
+
+        case OP_debug_scope:
+            put_debug_scope(&bc_out, resolve_debug_scope(s, get_u16(bc_buf + pos + 1)));
+            break;
 
         case OP_eval: /* convert scope index to adjusted variable index */
             {
@@ -35946,10 +36178,12 @@ static __exception int resolve_variables(JSContext *ctx, JSFunctionDef *s)
         case OP_ret:
             if (OPTIMIZE) {
                 /* remove dead code */
-                int line = -1;
+                int line = -1, skipped_scope = -1;
                 dbuf_put(&bc_out, bc_buf + pos, len);
-                pos = skip_dead_code(s, bc_buf, bc_len, pos + len, &line);
+                pos = skip_dead_code(s, bc_buf, bc_len, pos + len, &line, &skipped_scope);
                 pos_next = pos;
+                if (pos < bc_len && skipped_scope >= 0)
+                    put_debug_scope(&bc_out, resolve_debug_scope(s, skipped_scope));
                 if (pos < bc_len && line >= 0 && line_num != line) {
                     line_num = line;
                     s->line_number_size++;
@@ -36373,6 +36607,7 @@ static void put_short_code(DynBuf *bc_out, int op, int idx)
 static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
 {
     int pos, pos_next, bc_len, op, op1, len, i, line_num;
+    int skipped_scope = -1;
     const uint8_t *bc_buf;
     DynBuf bc_out;
     LabelSlot *label_slots, *ls;
@@ -36474,8 +36709,19 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
         put_short_code(&bc_out, OP_put_loc, s->arg_var_object_idx);
     }
 
+#ifdef CONFIG_DEBUGGER
+    /* Watch evaluation can require its own setup before the first user
+       instruction. Do not count that setup as a legacy line transition. */
+    if (s->debug_scope_level != INT_MIN && !s->has_eval_call && !s->legacy_has_prologue)
+        s->legacy_prologue_skip = bc_out.size;
+#endif
+
     for (pos = 0; pos < bc_len; pos = pos_next) {
         int val;
+        if (skipped_scope >= 0) {
+            put_debug_scope(&bc_out, skipped_scope);
+            skipped_scope = -1;
+        }
         op = bc_buf[pos];
         len = opcode_info[op].size;
         pos_next = pos + len;
@@ -36485,6 +36731,12 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
                compressed table to reduce memory usage and get better
                performance */
             line_num = get_u32(bc_buf + pos + 1);
+            break;
+
+        case OP_debug_scope:
+        case OP_debug_point:
+        case OP_debug_break:
+            dbuf_put(&bc_out, bc_buf + pos, len);
             break;
 
         case OP_label:
@@ -36527,7 +36779,7 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
                     if (cc.line_num >= 0) line_num = cc.line_num;
                     add_pc2line_info(s, bc_out.size, line_num);
                     put_short_code(&bc_out, op + 1, argc);
-                    pos_next = skip_dead_code(s, bc_buf, bc_len, cc.pos, &line_num);
+                    pos_next = skip_dead_code(s, bc_buf, bc_len, cc.pos, &line_num, &skipped_scope);
                     break;
                 }
                 add_pc2line_info(s, bc_out.size, line_num);
@@ -36541,7 +36793,7 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
         case OP_return_async:
         case OP_throw:
         case OP_throw_error:
-            pos_next = skip_dead_code(s, bc_buf, bc_len, pos_next, &line_num);
+            pos_next = skip_dead_code(s, bc_buf, bc_len, pos_next, &line_num, &skipped_scope);
             goto no_change;
 
         case OP_goto:
@@ -36563,7 +36815,7 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
                     update_label(s, label, -1);
                     add_pc2line_info(s, bc_out.size, line_num);
                     dbuf_putc(&bc_out, op1);
-                    pos_next = skip_dead_code(s, bc_buf, bc_len, pos_next, &line_num);
+                    pos_next = skip_dead_code(s, bc_buf, bc_len, pos_next, &line_num, &skipped_scope);
                     break;
                 }
                 /* XXX: should duplicate single instructions followed by goto or return */
@@ -36618,7 +36870,7 @@ static __exception int resolve_labels(JSContext *ctx, JSFunctionDef *s)
         has_label:
             add_pc2line_info(s, bc_out.size, line_num);
             if (op == OP_goto) {
-                pos_next = skip_dead_code(s, bc_buf, bc_len, pos_next, &line_num);
+                pos_next = skip_dead_code(s, bc_buf, bc_len, pos_next, &line_num, &skipped_scope);
             }
             assert(label >= 0 && label < s->label_count);
             ls = &label_slots[label];
@@ -37642,6 +37894,10 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
     int function_size, byte_code_offset, cpool_offset;
     int closure_var_offset, vardefs_offset;
     BOOL strip_var_debug;
+    BOOL may_eval = fd->has_eval_call;
+#ifdef CONFIG_DEBUGGER
+    may_eval |= fd->debug_scope_level != INT_MIN;
+#endif
     
     /* recompute scope linkage */
     for (scope = 0; scope < fd->scope_count; scope++) {
@@ -37669,14 +37925,24 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
         }
     }
 
-    /* if the function contains an eval call, the closure variables
+    /* if the function may evaluate JS in its frame, the closure variables
        are used to compile the eval and they must be ordered by scope,
        so it is necessary to create the closure variables before any
        other variable lookup is done. */
-    if (fd->has_eval_call) {
+    if (may_eval) {
         if (add_eval_variables(ctx, fd))
             goto fail;
     }
+#ifdef CONFIG_DEBUGGER
+    if (fd->debug_scope_level != INT_MIN) {
+        /* Debugger eval can capture a lexical variable at any point.
+           Set up its capture before resolution emits close instructions. */
+        for (idx = 0; idx < fd->var_count; idx++) {
+            if (fd->vars[idx].scope_level != 0 && capture_var(fd, &fd->vars[idx]))
+                goto fail;
+        }
+    }
+#endif
 
     /* add the module global variables in the closure */
     if (fd->is_eval) {
@@ -37823,7 +38089,9 @@ static JSValue js_create_function(JSContext *ctx, JSFunctionDef *fd)
          */
         b->has_debug = 1;
 #ifdef CONFIG_DEBUGGER
-        b->debug_lines = ctx->debugger_enabled;
+        b->debug_lines = ctx->debugger_enabled && !ctx->rt->debugger_inspection_depth;
+        b->debug_points = fd->debug_scope_level != INT_MIN;
+        b->debug.legacy_prologue_skip = fd->legacy_prologue_skip;
 #endif
         b->debug.filename = fd->filename;
 
@@ -38507,6 +38775,7 @@ static __exception int js_parse_function_decl2(JSParseState *s,
             if (js_parse_function_check_names(s, fd, func_name))
                 goto fail;
 
+            emit_debug_point(s, s->token.ptr, OP_debug_point);
             if (js_parse_assign_expr(s))
                 goto fail;
 
@@ -38809,20 +39078,127 @@ static JSValue JS_EvalFunctionInternal(JSContext *ctx, JSValue fun_obj,
     return ret_val;
 }
 
+#ifdef CONFIG_DEBUGGER
+static int js_debugger_collect_positions(JSContext *ctx, JSFunctionBytecode *b,
+                                         uint64_t source_id, DynBuf *positions)
+{
+    int i;
+
+    if (js_check_stack_overflow(ctx->rt, 0)) {
+        JS_ThrowStackOverflow(ctx);
+        return -1;
+    }
+    if (!b->debug_points)
+        return 0;
+    b->debug_source_id = source_id;
+    if (positions) {
+        int offset, size;
+        for (offset = 0; offset < b->byte_code_len; offset += size) {
+            const uint8_t *pc = b->byte_code_buf + offset;
+            int op = *pc;
+            if (op >= OP_COUNT || (size = short_opcode_info(op).size) <= 0 ||
+                size > b->byte_code_len - offset) {
+                JS_ThrowInternalError(ctx, "invalid debug bytecode");
+                return -1;
+            }
+            if (op == OP_debug_point || op == OP_debug_break) {
+                JSDebuggerPosition entry = {
+                    get_u32(pc + 1), get_u32(pc + 5),
+                    op == OP_debug_break ? JS_DEBUGGER_STATEMENT : JS_DEBUGGER_POINT,
+                };
+                if (dbuf_put(positions, (const uint8_t *)&entry, sizeof(entry))) {
+                    JS_ThrowOutOfMemory(ctx);
+                    return -1;
+                }
+            }
+        }
+    }
+    for (i = 0; i < b->cpool_count; i++) {
+        JSValue item = b->cpool[i];
+        if (JS_VALUE_GET_TAG(item) == JS_TAG_FUNCTION_BYTECODE &&
+            js_debugger_collect_positions(ctx, JS_VALUE_GET_PTR(item), source_id, positions))
+            return -1;
+    }
+    return 0;
+}
+
+static int js_debugger_compare_positions(const void *a, const void *b, void *opaque)
+{
+    const JSDebuggerPosition *left = a, *right = b;
+    if (left->line != right->line)
+        return left->line < right->line ? -1 : 1;
+    if (left->column != right->column)
+        return left->column < right->column ? -1 : 1;
+    return (int)left->kind - (int)right->kind;
+}
+
+static int js_debugger_publish_source(JSValueConst root)
+{
+    JSFunctionBytecode *b;
+    JSContext *ctx;
+    uint64_t source_id;
+    BOOL publish;
+    DynBuf points;
+    int ret;
+
+    if (JS_VALUE_GET_TAG(root) == JS_TAG_MODULE) {
+        JSModuleDef *m = JS_VALUE_GET_PTR(root);
+        root = m->func_obj;
+    }
+    if (JS_VALUE_GET_TAG(root) != JS_TAG_FUNCTION_BYTECODE)
+        return 0;
+    b = JS_VALUE_GET_PTR(root);
+    ctx = b->realm;
+    if (!b->debug_points || !ctx->debugger_enabled ||
+        (!ctx->debugger_source && !ctx->debugger_position) ||
+        ctx->rt->debugger_inspection_depth)
+        return 0;
+
+    publish = ctx->debugger_source && b->debug_source_generation != ctx->debugger_generation;
+    source_id = b->debug_source_id;
+    if (source_id && !publish)
+        return 0;
+    if (!source_id)
+        source_id = ++ctx->rt->debugger_source_counter;
+    js_dbuf_init(ctx, &points);
+    ret = js_debugger_collect_positions(ctx, b, source_id, publish ? &points : NULL);
+    if (!ret && publish) {
+        JSDebuggerPosition *entries = (JSDebuggerPosition *)points.buf;
+        size_t count = points.size / sizeof(*entries), i, unique = 0;
+        if (count > 1)
+            rqsort(entries, count, sizeof(*entries), js_debugger_compare_positions, NULL);
+        for (i = 0; i < count; i++) {
+            if (!unique || js_debugger_compare_positions(&entries[unique - 1], &entries[i], NULL))
+                entries[unique++] = entries[i];
+        }
+        b->debug_source_generation = ctx->debugger_generation;
+        ctx->debugger_source(ctx, source_id, b->debug.filename, entries, unique);
+    }
+    dbuf_free(&points);
+    return ret;
+}
+#endif
+
 JSValue JS_EvalFunction(JSContext *ctx, JSValue fun_obj)
 {
+#ifdef CONFIG_DEBUGGER
+    if (js_debugger_publish_source(fun_obj)) {
+        JS_FreeValue(ctx, fun_obj);
+        return JS_EXCEPTION;
+    }
+#endif
     return JS_EvalFunctionInternal(ctx, fun_obj, ctx->global_obj, NULL, NULL);
 }
 
 /* 'input' must be zero terminated i.e. input[input_len] = '\0'. */
-static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
-                                 const char *input, size_t input_len,
-                                 const char *filename, int flags, int scope_idx, int first_line)
+static JSValue js_eval_in_frame(JSContext *ctx, JSValueConst this_obj,
+                                const char *input, size_t input_len,
+                                const char *filename, int flags, int scope_idx,
+                                int first_line, JSStackFrame *sf)
 {
     JSParseState s1, *s = &s1;
     int err, js_mode, eval_type;
     JSValue fun_obj, ret_val;
-    JSStackFrame *sf;
     JSVarRef **var_refs;
     JSFunctionBytecode *b;
     JSFunctionDef *fd;
@@ -38837,7 +39213,6 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     m = NULL;
     if (eval_type == JS_EVAL_TYPE_DIRECT) {
         JSObject *p;
-        sf = ctx->rt->current_stack_frame;
         assert(sf != NULL);
         assert(JS_VALUE_GET_TAG(sf->cur_func) == JS_TAG_OBJECT);
         p = JS_VALUE_GET_OBJ(sf->cur_func);
@@ -38922,6 +39297,14 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
             goto fail1;
         fun_obj = JS_NewModuleValue(ctx, m);
     }
+#ifdef CONFIG_DEBUGGER
+    if (js_debugger_publish_source(fun_obj)) {
+        JS_FreeValue(ctx, fun_obj);
+        if (m)
+            goto fail1;
+        return JS_EXCEPTION;
+    }
+#endif
     if (flags & JS_EVAL_FLAG_COMPILE_ONLY) {
         ret_val = fun_obj;
     } else {
@@ -38933,6 +39316,14 @@ static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
     if (m)
         JS_FreeValue(ctx, JS_MKPTR(JS_TAG_MODULE, m));
     return JS_EXCEPTION;
+}
+
+static JSValue __JS_EvalInternal(JSContext *ctx, JSValueConst this_obj,
+                                 const char *input, size_t input_len,
+                                 const char *filename, int flags, int scope_idx, int first_line)
+{
+    return js_eval_in_frame(ctx, this_obj, input, input_len, filename, flags,
+                            scope_idx, first_line, ctx->rt->current_stack_frame);
 }
 
 /* the indirection is needed to make 'eval' optional */
@@ -39146,7 +39537,7 @@ typedef enum BCTagEnum {
     BC_TAG_OBJECT_REFERENCE,
 } BCTagEnum;
 
-#define BC_VERSION 5
+#define BC_VERSION 6
 
 typedef struct BCWriterState {
     JSContext *ctx;
@@ -39349,6 +39740,10 @@ static void bc_byte_swap(uint8_t *bc_buf, int bc_len)
             put_u16(bc_buf + pos + 1 + 2,
                     bswap16(get_u16(bc_buf + pos + 1 + 2)));
             break;
+        case OP_FMT_u32_u32:
+            put_u32(bc_buf + pos + 1, bswap32(get_u32(bc_buf + pos + 1)));
+            put_u32(bc_buf + pos + 5, bswap32(get_u32(bc_buf + pos + 5)));
+            break;
         default:
             break;
         }
@@ -39484,6 +39879,7 @@ static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
     bc_set_flags(&flags, &idx, b->arguments_allowed, 1);
     bc_set_flags(&flags, &idx, b->has_debug, 1);
     bc_set_flags(&flags, &idx, b->is_direct_or_indirect_eval, 1);
+    bc_set_flags(&flags, &idx, b->debug_points, 1);
     assert(idx <= 16);
     bc_put_u16(s, flags);
     bc_put_u8(s, b->js_mode);
@@ -39535,6 +39931,7 @@ static int JS_WriteFunctionTag(BCWriterState *s, JSValueConst obj)
 
     if (b->has_debug) {
         bc_put_atom(s, b->debug.filename);
+        bc_put_leb128(s, b->debug.legacy_prologue_skip);
         bc_put_leb128(s, b->debug.pc2line_len);
         dbuf_put(&s->dbuf, b->debug.pc2line_buf, b->debug.pc2line_len);
         if (b->debug.source) {
@@ -40412,6 +40809,7 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
     bc.debug_lines = bc.has_debug && ctx->debugger_enabled;
 #endif
     bc.is_direct_or_indirect_eval = bc_get_flags(v16, &idx, 1);
+    bc.debug_points = bc_get_flags(v16, &idx, 1) && bc.has_debug;
     bc.read_only_bytecode = s->is_rom_data;
     if (bc_get_u8(s, &v8))
         goto fail;
@@ -40547,6 +40945,8 @@ static JSValue JS_ReadFunctionTag(BCReaderState *s)
 #ifdef DUMP_READ_OBJECT
         bc_read_trace(s, "filename: "); print_atom(s->ctx, b->debug.filename); printf("\n");
 #endif
+        if (bc_get_leb128_int(s, &b->debug.legacy_prologue_skip))
+            goto fail;
         if (bc_get_leb128_int(s, &b->debug.pc2line_len))
             goto fail;
         if (b->debug.pc2line_len) {
@@ -41148,6 +41548,12 @@ JSValue JS_ReadObject2(JSContext *ctx, const uint8_t *buf, size_t buf_len,
     if (remaining)
         *remaining = s->buf_end - s->ptr;
     bc_reader_free(s);
+#ifdef CONFIG_DEBUGGER
+    if (js_debugger_publish_source(obj)) {
+        JS_FreeValue(ctx, obj);
+        return JS_EXCEPTION;
+    }
+#endif
     return obj;
 }
 
@@ -66389,6 +66795,197 @@ int JS_AddIntrinsicWeakRef(JSContext *ctx)
 
 #ifdef CONFIG_DEBUGGER
 
+static JSStackFrame *debugger_get_frame(JSContext *ctx, int stack_index)
+{
+    JSRuntime *rt = ctx->rt;
+    JSDebuggerStop *stop = rt->debugger_stop;
+    JSStackFrame *sf;
+
+    if (stack_index < 0 || rt->debugger_inspection_depth ||
+        !stop || stop->ctx != ctx || stop->frame != rt->current_stack_frame)
+        return NULL;
+    sf = stop->frame;
+    while (sf && stack_index-- > 0)
+        sf = sf->prev_frame;
+    return sf;
+}
+
+/* Scope markers are part of the final bytecode layout. Looking up the
+   saved instruction address works across jumps and independently of line or
+   statement boundaries, including callbacks from getters and setters. */
+static int debugger_find_scope(JSFunctionBytecode *b, const uint8_t *target_pc,
+                               int *line, int *column)
+{
+    const uint8_t *pc, *end = b->byte_code_buf + b->byte_code_len;
+    int scope = ARG_SCOPE_END - 1;
+
+    if (!target_pc || target_pc < b->byte_code_buf || target_pc >= end)
+        return scope;
+    for (pc = b->byte_code_buf; pc <= target_pc;) {
+        int op = *pc;
+        int len;
+        if (op >= OP_COUNT)
+            return ARG_SCOPE_END - 1;
+        len = short_opcode_info(op).size;
+        if (!len || len > end - pc)
+            return ARG_SCOPE_END - 1;
+        if (op == OP_debug_scope)
+            scope = get_u16(pc + 1) + ARG_SCOPE_END;
+        if (line && (op == OP_debug_point || op == OP_debug_break)) {
+            *line = get_u32(pc + 1);
+            *column = get_u32(pc + 5);
+        }
+        pc += len;
+    }
+    return scope;
+}
+
+int JS_DebuggerGetFrame(JSContext *ctx, int stack_index, uint64_t *frame_id,
+                       uint64_t *source_id, JSAtom *file_name, JSAtom *function_name,
+                       int *line, int *column, int *is_native)
+{
+    JSStackFrame *sf = debugger_get_frame(ctx, stack_index);
+    JSFunctionBytecode *b;
+    const uint8_t *pc;
+    int position_line = 0, position_column = 0, legacy_line, legacy_column;
+
+    if (!sf)
+        return -1;
+    *frame_id = sf->debug_frame_id;
+    *source_id = 0;
+    *file_name = *function_name = JS_ATOM_NULL;
+    *line = *column = 0;
+    b = JS_GetFunctionBytecode(sf->cur_func);
+    *is_native = !b;
+    if (!b)
+        return 0;
+    *function_name = b->func_name;
+    if (!b->has_debug)
+        return 0;
+
+    *source_id = b->debug_source_id;
+    *file_name = b->debug.filename;
+    pc = sf->debug_pc;
+    if (!pc && sf->cur_pc && sf->cur_pc > b->byte_code_buf)
+        pc = sf->cur_pc - 1;
+    if (!pc || pc < b->byte_code_buf || pc >= b->byte_code_buf + b->byte_code_len)
+        return 0;
+    if (b->debug_source_id) {
+        debugger_find_scope(b, pc, &position_line, &position_column);
+        if (*pc == OP_debug_point || *pc == OP_debug_break) {
+            *line = position_line;
+            *column = position_column;
+            return 0;
+        }
+    }
+    legacy_line = find_line_num(b->realm, b, pc - b->byte_code_buf, &legacy_column);
+    if (legacy_line > 0) {
+        *line = legacy_line;
+        if (legacy_line == position_line)
+            *column = position_column;
+    }
+    return 0;
+}
+
+static BOOL debugger_scope_valid(JSFunctionBytecode *b, int scope)
+{
+    int i, remaining = b->var_count;
+    if (scope < ARG_SCOPE_END || (b->arg_count + b->var_count > 0 && !b->vardefs))
+        return FALSE;
+    while (scope >= 0) {
+        JSBytecodeVarDef *vd;
+        if (scope >= b->var_count || !remaining--)
+            return FALSE;
+        vd = &b->vardefs[b->arg_count + scope];
+        if (vd->has_scope && (!vd->is_captured || vd->var_ref_idx >= b->var_ref_count))
+            return FALSE;
+        scope = vd->scope_next;
+    }
+    if (scope < ARG_SCOPE_END)
+        return FALSE;
+    for (i = 0; i < b->arg_count + b->var_count; i++) {
+        JSBytecodeVarDef *vd = &b->vardefs[i];
+        if (scope == ARG_SCOPE_END) {
+            if (i < b->arg_count || vd->has_scope ||
+                !is_var_in_arg_scope(vd->var_name, vd->var_kind))
+                continue;
+        } else {
+            if (i >= b->arg_count && (vd->has_scope || vd->var_name == JS_ATOM__ret_ ||
+                                     vd->var_name == JS_ATOM_NULL))
+                continue;
+        }
+        if (!vd->is_captured || vd->var_ref_idx >= b->var_ref_count)
+            return FALSE;
+    }
+    return TRUE;
+}
+
+uint32_t JS_DebuggerPushInspection(JSContext *ctx, JSValue *saved_exception,
+                                   int *uncatchable)
+{
+    JSRuntime *rt = ctx->rt;
+    *uncatchable = rt->current_exception_is_uncatchable;
+    *saved_exception = JS_GetException(ctx);
+    rt->current_exception_is_uncatchable = FALSE;
+    return rt->debugger_inspection_depth++;
+}
+
+void JS_DebuggerPopInspection(JSContext *ctx, uint32_t previous_depth,
+                               const JSValue *saved_exception, int uncatchable)
+{
+    JSRuntime *rt = ctx->rt;
+    JS_FreeValue(ctx, rt->current_exception);
+    rt->current_exception = *saved_exception;
+    rt->current_exception_is_uncatchable = uncatchable;
+    rt->debugger_inspection_depth = previous_depth;
+}
+
+int JS_DebuggerEvalInFrame(JSContext *ctx, int stack_index,
+                          const char *input, size_t input_len,
+                          JSValue *result, JSValue *exception)
+{
+    JSRuntime *rt = ctx->rt;
+    JSStackFrame *sf = debugger_get_frame(ctx, stack_index);
+    JSFunctionBytecode *b;
+    JSValue saved_exception, value;
+    JSInterruptHandler *interrupt_handler = rt->interrupt_handler;
+    void *interrupt_opaque = rt->interrupt_opaque;
+    int uncatchable, scope;
+    uint32_t previous_depth;
+
+    *result = JS_UNDEFINED;
+    *exception = JS_UNDEFINED;
+    previous_depth = JS_DebuggerPushInspection(ctx, &saved_exception, &uncatchable);
+    b = sf ? JS_GetFunctionBytecode(sf->cur_func) : NULL;
+    if (!sf) {
+        value = JS_ThrowTypeError(ctx, "frame index requires an active debugger stop");
+    } else if (!b) {
+        value = JS_ThrowTypeError(ctx, "cannot evaluate in a native frame");
+    } else if (!b->realm->eval_internal) {
+        value = JS_ThrowTypeError(ctx, "eval is not supported in this realm");
+    } else if (!input && input_len) {
+        value = JS_ThrowTypeError(ctx, "missing debugger expression");
+    } else {
+        scope = debugger_find_scope(b, sf->debug_pc, NULL, NULL);
+        if (!debugger_scope_valid(b, scope)) {
+            value = JS_ThrowTypeError(ctx, "frame was compiled without debugger scope data");
+        } else {
+            value = js_eval_in_frame(b->realm, sf->debug_this,
+                                     input_len ? input : "", input_len,
+                                     "<watch>", JS_EVAL_TYPE_DIRECT, scope, 1, sf);
+        }
+    }
+
+    if (JS_IsException(value))
+        *exception = JS_GetException(ctx);
+    else
+        *result = value;
+    rt->interrupt_handler = interrupt_handler;
+    rt->interrupt_opaque = interrupt_opaque;
+    JS_DebuggerPopInspection(ctx, previous_depth, &saved_exception, uncatchable);
+    return JS_IsException(value) ? -1 : 0;
+}
+
 void* js_debugger_get_object_id(JSValue val) {
   JSObject *p = JS_VALUE_GET_OBJ(val);
   return p;
@@ -66543,6 +67140,14 @@ void JS_SetBreakpointHandler(JSContext *ctx, JSDebuggerCheckLineNoF* debugger_ch
 void JS_SetDebuggerMode(JSContext *ctx, int onoff)
 {
   ctx->debugger_enabled = onoff;
+}
+
+void JS_SetDebuggerHandlers(JSContext *ctx, JSDebuggerSourceF *source,
+                            JSDebuggerPositionF *position)
+{
+    ctx->debugger_source = source;
+    ctx->debugger_position = position;
+    ctx->debugger_generation = ++ctx->rt->debugger_generation_counter;
 }
 
 #endif

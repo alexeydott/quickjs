@@ -1290,13 +1290,50 @@ void JS_PrintValue(JSContext *ctx, JSPrintValueWrite *write_func, void *write_op
 #ifdef CONFIG_DEBUGGER
 typedef JS_BOOL JSDebuggerCheckLineNoF(JSContext *ctx, JSAtom file_name, uint32_t line_no, const uint8_t *pc);
 
+enum {
+    JS_DEBUGGER_POINT = 0,
+    JS_DEBUGGER_STATEMENT = 1,
+};
+
+typedef struct JSDebuggerPosition {
+    uint32_t line, column, kind;
+} JSDebuggerPosition;
+
+/* Callbacks run on the context's execution thread. Positions and filename
+   are borrowed for the duration of the call. A hit PC is opcode address + 1. */
+typedef void JSDebuggerSourceF(JSContext *ctx, uint64_t source_id,
+                               JSAtom filename, const JSDebuggerPosition *points,
+                               uint32_t count);
+typedef void JSDebuggerPositionF(JSContext *ctx, uint64_t source_id,
+                                 JSAtom filename, uint32_t line, uint32_t column,
+                                 uint32_t kind, const uint8_t *pc);
+
 void JS_SetBreakpointHandler(JSContext *ctx, JSDebuggerCheckLineNoF* line_hit_handler);
 void JS_SetDebuggerMode(JSContext *ctx, int onoff);
+void JS_SetDebuggerHandlers(JSContext *ctx, JSDebuggerSourceF *source,
+                            JSDebuggerPositionF *position);
 
 uint32_t js_debugger_stack_depth(JSContext *ctx);
 JSValue  js_debugger_build_backtrace(JSContext *ctx, const uint8_t *cur_pc);
 JSValue  js_debugger_closure_variables(JSContext *ctx, int stack_index);
 JSValue  js_debugger_local_variables(JSContext *ctx, int stack_index);
+
+/* Use only during a synchronous position callback on the runtime owner
+   thread. The index includes native frames. Atoms are borrowed. */
+int JS_DebuggerGetFrame(JSContext *ctx, int stack_index, uint64_t *frame_id,
+                       uint64_t *source_id, JSAtom *file_name, JSAtom *function_name,
+                       int *line, int *column, int *is_native);
+/* Input is zero-terminated UTF-8. On success result owns the returned value.
+   On failure exception owns the thrown value. The other output is undefined. */
+int JS_DebuggerEvalInFrame(JSContext *ctx, int stack_index,
+                           const char *input, size_t input_len,
+                           JSValue *result, JSValue *exception);
+/* Suspend notifications and save the pending exception for nested inspection.
+   Pair the calls in order. Pop consumes the saved exception. */
+uint32_t JS_DebuggerPushInspection(JSContext *ctx, JSValue *saved_exception,
+                                   int *uncatchable);
+void JS_DebuggerPopInspection(JSContext *ctx, uint32_t previous_depth,
+                              const JSValue *saved_exception, int uncatchable);
 
 void *js_debugger_get_object_id(JSValue val);
 #endif

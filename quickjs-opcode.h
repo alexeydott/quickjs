@@ -44,6 +44,7 @@ FMT(loc)
 FMT(arg)
 FMT(var_ref)
 FMT(u32)
+FMT(u32_u32)
 FMT(i32)
 FMT(const)
 FMT(label)
@@ -262,7 +263,10 @@ DEF(using_dispose_async, 3, 0, 1, loc)
 DEF(using_dispose_merge, 1, 2, 1, none)
 DEF(  using_dispose_end, 1, 1, 0, none)
 DEF(        using_check, 2, 1, 2, u8) /* obj -> obj method */
+DEF(    debug_point, 9, 0, 0, u32_u32) /* one-based line, UTF-16 column */
+DEF(    debug_break, 9, 0, 0, u32_u32) /* debugger statement */
 /* must be the last non short and non temporary opcode */
+DEF(    debug_scope, 3, 0, 0, u16)
 DEF(            nop, 1, 0, 0, none)
 
 /* temporary opcodes: never emitted in the final bytecode */
