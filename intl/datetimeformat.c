@@ -1226,6 +1226,13 @@ static int dtf_format_from_pattern(JSContext *ctx, DynBuf *db,
                 width++;
                 p++;
             }
+            /* Component formatting uses the locale's field order and literals
+               with the numeric widths requested by the caller. */
+            if (s->dateStyle == DTF_STYLE_UNSET && s->timeStyle == DTF_STYLE_UNSET) {
+                if (c == 'y') width = s->year == DTF_YEAR_2DIGIT ? 2 : 1;
+                if (c == 'M') width = s->month == DTF_MONTH_2DIGIT ? 2 : 1;
+                if (c == 'd') width = s->day == DTF_DAY_2DIGIT ? 2 : 1;
+            }
             switch (c) {
             case 'y': {
                 int yr = (s->calendar == CAL_CHINESE || s->calendar == CAL_DANGI) ? relatedYear : era_year;
@@ -1761,9 +1768,15 @@ static JSValue dtf_format_date(JSContext *ctx, JSDateTimeFormatData *s, double m
             }
             dtf_subformat_free(ctx, &date_sub);
             dtf_subformat_free(ctx, &time_sub);
-        } else if (s->dateStyle != DTF_STYLE_UNSET) {
+        } else if (s->dateStyle != DTF_STYLE_UNSET ||
+                   (s->timeStyle == DTF_STYLE_UNSET && !has_time &&
+                    (s->calendar == CAL_GREGORY || s->calendar == CAL_ISO8601) &&
+                    weekday_opt == DTF_WEEKDAY_UNSET && s->era == DTF_ERA_UNSET &&
+                    year_opt != DTF_YEAR_UNSET && day_opt != DTF_DAY_UNSET &&
+                    (month_opt == DTF_MONTH_NUMERIC || month_opt == DTF_MONTH_2DIGIT))) {
             const char *pattern = NULL;
             switch (s->dateStyle) {
+            case DTF_STYLE_UNSET: /* numeric year, month and day */
             case DTF_STYLE_SHORT:
                 pattern = date_pattern_tab[ldata->datePatternShort_idx];
                 break;

@@ -270,6 +270,8 @@ DEF(    debug_scope, 3, 0, 0, u16)
 DEF(            nop, 1, 0, 0, none)
 
 /* temporary opcodes: never emitted in the final bytecode */
+def(   annex_b_copy, 3, 0, 0, u16) /* copy the block function to its var binding */
+def(   class_strict, 2, 0, 0, u8) /* lowered to set_strict in the final pass */
 
 def(    enter_scope, 3, 0, 0, u16)  /* emitted in phase 1, removed in phase 2 */
 def(    leave_scope, 3, 0, 0, u16)  /* emitted in phase 1, removed in phase 2 */
@@ -370,6 +372,7 @@ DEF(        is_null, 1, 1, 1, none)
 DEF(typeof_is_undefined, 1, 1, 1, none)
 DEF( typeof_is_function, 1, 1, 1, none)
 #endif
+DEF(     set_strict, 2, 0, 0, u8)
 
 #undef DEF
 #undef def

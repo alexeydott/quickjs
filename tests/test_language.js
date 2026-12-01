@@ -1031,6 +1031,43 @@ async function test_await_using()
     }
 }
 
+function test_class_strict_regions()
+{
+    var run = Function("obj", `
+        try { class C { [(obj.a = 1)]() {} } }
+        catch (err) { if (!(err instanceof TypeError)) throw err; }
+        obj.b = 2;
+        return class extends (eval("obj.c = 3"), Object) {};
+    `);
+    assert_throws(TypeError, () => run(Object.freeze({})));
+    var after = Function("obj", `
+        try { class C { [(obj.a = 1)]() {} } }
+        catch (err) { obj.b = 2; return err instanceof TypeError; }
+    `);
+    assert(after(Object.freeze({})), true);
+    assert(Function("return (class {}).name")(), "");
+}
+
+function test_dynamic_parameters_and_var_bindings()
+{
+    var calls = [];
+    var param = { toString() { calls.push("param"); return "é"; } };
+    var body = { toString() { calls.push("body"); return "return é + 1"; } };
+    assert(Function(param, body)(41), 42);
+    assert(calls.join(), "param,body");
+    assert(Function("return typeof anonymous")(), "undefined");
+
+    var duplicate = Function(`
+        { function f() { return 1 } var first = f; function f() { return 2 } }
+        return first === f && f() === 2;
+    `);
+    assert(duplicate(), true);
+    var parameterWrite = Function("x = (arguments = 41)", "var arguments; return arguments");
+    assert(parameterWrite(), 41);
+}
+
+test_class_strict_regions();
+test_dynamic_parameters_and_var_bindings();
 test_op1();
 test_cvt();
 test_eq();
