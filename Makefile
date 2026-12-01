@@ -336,8 +336,11 @@ QJSC_DEFINES+=-DCONFIG_LTO
 endif
 QJSC_HOST_DEFINES:=-DCONFIG_CC=\"$(HOST_CC)\" -DCONFIG_PREFIX=\"$(PREFIX)\"
 
-$(OBJDIR)/qjsc.o: CFLAGS+=$(QJSC_DEFINES)
-$(OBJDIR)/qjsc.host.o: CFLAGS+=$(QJSC_HOST_DEFINES)
+# qjsc links generated executables against the same libraries as the CLI.
+comma := ,
+qjsc_libs = $(foreach flag,$(1),"$(flag)"$(comma))
+$(OBJDIR)/qjsc.o: CFLAGS+=$(QJSC_DEFINES) '-DCONFIG_QJSC_LIBS=$(call qjsc_libs,$(LIBS))'
+$(OBJDIR)/qjsc.host.o: CFLAGS+=$(QJSC_HOST_DEFINES) '-DCONFIG_QJSC_LIBS=$(call qjsc_libs,$(HOST_LIBS))'
 
 ifdef CONFIG_LTO
 LTOEXT=.lto

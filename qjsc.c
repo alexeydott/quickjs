@@ -474,7 +474,14 @@ int exec_cmd(char **argv)
 static int output_executable(const char *out_filename, const char *cfilename,
                              BOOL use_lto, BOOL verbose, const char *exename)
 {
-    const char *argv[64];
+    static const char *const libs[] = {
+#ifdef CONFIG_QJSC_LIBS
+        CONFIG_QJSC_LIBS
+#else
+        "-lm", "-ldl", "-lpthread",
+#endif
+    };
+    const char *argv[64 + countof(libs)];
     const char **arg, *bn_suffix, *lto_suffix;
     char libjsname[1024];
     char exe_dir[1024], inc_dir[1024], lib_dir[1024], buf[1024], *p;
@@ -532,9 +539,8 @@ static int output_executable(const char *out_filename, const char *cfilename,
     snprintf(libjsname, sizeof(libjsname), "%s/libquickjs%s%s.a",
              lib_dir, bn_suffix, lto_suffix);
     *arg++ = libjsname;
-    *arg++ = "-lm";
-    *arg++ = "-ldl";
-    *arg++ = "-lpthread";
+    for (size_t i = 0; i < countof(libs); i++)
+        *arg++ = libs[i];
     *arg = NULL;
 
     if (verbose) {

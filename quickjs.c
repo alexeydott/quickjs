@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <string.h>
 #include <assert.h>
 #include <sys/time.h>
@@ -18619,8 +18620,9 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
 
 #ifdef CONFIG_DEBUGGER
     int debug_line = -1;
-#define NEXT_OPCODE() (unlikely((b->debug_lines && ctx->debugger_check_line_no) || \
-                                (b->debug_points && ctx->debugger_position)) ? \
+#define NEXT_OPCODE() (unlikely(ctx->debugger_enabled && \
+                                ((b->debug_lines && ctx->debugger_check_line_no) || \
+                                 (b->debug_points && ctx->debugger_position))) ? \
     (js_debugger_dispatch(ctx, b, sf, pc, &debug_line), *pc++) : *pc++)
 #else
 #define NEXT_OPCODE() (*pc++)
@@ -39538,6 +39540,8 @@ typedef enum BCTagEnum {
 } BCTagEnum;
 
 #define BC_VERSION 6
+/* The debugger changed function bytecode, but kept the version 5 data layout. */
+#define BC_VERSION_LEGACY_DATA 5
 
 typedef struct BCWriterState {
     JSContext *ctx;
@@ -41475,7 +41479,7 @@ static int JS_ReadObjectAtoms(BCReaderState *s)
 
     if (bc_get_u8(s, &v8))
         return -1;
-    if (v8 != BC_VERSION) {
+    if (v8 != BC_VERSION && (v8 != BC_VERSION_LEGACY_DATA || s->allow_bytecode)) {
         JS_ThrowSyntaxError(s->ctx, "invalid version (%d expected=%d)",
                             v8, BC_VERSION);
         return -1;

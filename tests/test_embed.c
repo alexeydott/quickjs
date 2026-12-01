@@ -3,6 +3,27 @@
 #include <string.h>
 #include "quickjs.h"
 
+static void test_legacy_bytecode(JSContext *ctx)
+{
+    /* qjsc -s -c from cda9399f, compiling "42;". */
+    static const uint8_t bytecode[] = {
+        0x05, 0x00, 0x0c, 0x00, 0x02, 0x00, 0xae, 0x01,
+        0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x04,
+        0x01, 0x00, 0x00, 0x00, 0x00, 0xc1, 0x2a, 0xd1,
+        0x28,
+    };
+    JSValue result, error;
+    const char *message;
+
+    result = JS_ReadObject(ctx, bytecode, sizeof(bytecode), JS_READ_OBJ_BYTECODE);
+    assert(JS_IsException(result));
+    error = JS_GetException(ctx);
+    message = JS_ToCString(ctx, error);
+    assert(message && strstr(message, "invalid version"));
+    JS_FreeCString(ctx, message);
+    JS_FreeValue(ctx, error);
+}
+
 int main(void)
 {
     JSRuntime *rt = JS_NewRuntime();
@@ -17,6 +38,7 @@ int main(void)
     const char *str;
     const char code[] = "throw Error('line')";
 
+    test_legacy_bytecode(ctx);
     assert(JS_GetFastArray(ctx, arr, &items, &count) && count == 1);
     assert(JS_VALUE_GET_INT(items[0]) == 7);
     assert(JS_GetPropertyLength(ctx, &length, arr) == 0 && length == 1);
