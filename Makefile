@@ -173,6 +173,9 @@ ifdef CONFIG_TEMPORAL_INTL
 DEFINES+=-DCONFIG_TEMPORAL_INTL
 endif
 
+ifdef CONFIG_STORAGE
+DEFINES+=-DCONFIG_STORAGE
+endif
 ifdef CONFIG_JSX
 DEFINES+=-DCONFIG_JSX
 endif
@@ -277,6 +280,22 @@ HOST_LIBS=-lm -ldl -lpthread
 LIBS=-lm -lpthread
 ifndef CONFIG_WIN32
 LIBS+=-ldl
+endif
+ifdef CONFIG_STORAGE
+DYBASE_SRC=storage/dybase/src
+QJS_LIB_OBJS+=$(addprefix $(OBJDIR)/dybase-,btree.o database.o dybase.o file.o pagepool.o)
+STORAGE_CXXLIB?=$(if $(or $(CONFIG_DARWIN),$(CONFIG_FREEBSD)),-lc++,-lstdc++)
+LIBS+=$(STORAGE_CXXLIB)
+HOST_LIBS+=$(STORAGE_CXXLIB)
+
+$(OBJDIR)/dybase-%.o: $(DYBASE_SRC)/%.cpp | $(OBJDIR)
+	$(CC) $(CFLAGS_OPT) -std=c++11 -Istorage/dybase/include -c -o $@ $<
+$(OBJDIR)/dybase-%.host.o: $(DYBASE_SRC)/%.cpp | $(OBJDIR)
+	$(HOST_CC) $(CFLAGS_OPT) -std=c++11 -Istorage/dybase/include -c -o $@ $<
+$(OBJDIR)/dybase-%.nolto.o: $(DYBASE_SRC)/%.cpp | $(OBJDIR)
+	$(CC) $(CFLAGS_NOLTO) -std=c++11 -Istorage/dybase/include -c -o $@ $<
+$(OBJDIR)/dybase-%.debug.o: $(DYBASE_SRC)/%.cpp | $(OBJDIR)
+	$(CC) $(CFLAGS_DEBUG) -std=c++11 -Istorage/dybase/include -c -o $@ $<
 endif
 LIBS+=$(EXTRA_LIBS)
 
@@ -476,6 +495,9 @@ $(OBJDIR)/test_embed$(EXE): tests/test_embed.c $(QJS_LIB_OBJS)
 	$(CC) $(CFLAGS) $(LDFLAGS) -I. -o $@ $^ $(LIBS)
 
 test: qjs$(EXE) $(OBJDIR)/test_embed$(EXE)
+ifdef CONFIG_STORAGE
+	@db=$$(mktemp); $(WINE) ./qjs$(EXE) tests/test_storage.js "$$db"; status=$$?; rm -f "$$db"; exit $$status
+endif
 	$(WINE) ./$(OBJDIR)/test_embed$(EXE)
 ifdef CONFIG_JSX
 	$(WINE) ./qjs$(EXE) tests/test_jsx.js

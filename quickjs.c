@@ -188,6 +188,9 @@ enum {
     JS_CLASS_WEAK_REF,
     JS_CLASS_FINALIZATION_REGISTRY,
     
+#ifdef CONFIG_STORAGE
+    JS_CLASS_STORAGE_HANDLE, JS_CLASS_STORAGE_INDEX, JS_CLASS_STORAGE_ITER,
+#endif
     JS_CLASS_INIT_COUNT, /* last entry for predefined classes */
 };
 
@@ -517,14 +520,34 @@ typedef enum {
     JS_AUTOINIT_ID_PROTOTYPE,
     JS_AUTOINIT_ID_MODULE_NS,
     JS_AUTOINIT_ID_PROP,
+#ifdef CONFIG_STORAGE
+    JS_AUTOINIT_ID_STORAGE,
+#endif
 } JSAutoInitIDEnum;
 
 /* must be large enough to have a negligible runtime cost and small
    enough to call the interrupt callback often. */
 #define JS_INTERRUPT_COUNTER_INIT 10000
 
+#ifdef CONFIG_STORAGE
+typedef struct JSStorage JSStorage;
+typedef struct {
+    JSValue owner;
+    uint32_t oid;
+    int kind;
+} StorageRef;
+static void storage_mark_context(JSRuntime *, JSContext *, JS_MarkFunc *);
+static void storage_discard_context(JSContext *);
+static JSValue storage_load_ref(JSContext *, JSObject *, JSAtom, void *);
+int JS_StorageCheckpoint(JSContext *, int);
+#endif
+
 struct JSContext {
     JSGCObjectHeader header; /* must come first */
+#ifdef CONFIG_STORAGE
+    JSStorage *storage_list;
+    BOOL storage_installed, storage_gc_pending;
+#endif
     JSRuntime *rt;
     struct list_head link;
 
@@ -1040,6 +1063,9 @@ struct JSObject {
     /* count the number of weak references to this object. The object
        structure is freed only if header.ref_count = 0 and
        weakref_count = 0 */
+#ifdef CONFIG_STORAGE
+    struct StorageRecord *storage_record;
+#endif
     uint32_t weakref_count; 
     JSShape *shape; /* prototype and property names + flag */
     JSProperty *prop; /* array of properties */
@@ -2939,6 +2965,9 @@ static void JS_MarkContext(JSRuntime *rt, JSContext *ctx,
 
     JS_MarkValue(rt, ctx->global_obj, mark_func);
     JS_MarkValue(rt, ctx->global_var_obj, mark_func);
+#ifdef CONFIG_STORAGE
+    storage_mark_context(rt, ctx, mark_func);
+#endif
 
     JS_MarkValue(rt, ctx->throw_type_error, mark_func);
     JS_MarkValue(rt, ctx->eval_obj, mark_func);
@@ -2985,6 +3014,9 @@ void JS_FreeContext(JSContext *ctx)
     if (--js_rc(ctx)->ref_count > 0)
         return;
     assert(js_rc(ctx)->ref_count == 0);
+#ifdef CONFIG_STORAGE
+    storage_discard_context(ctx);
+#endif
 
 #ifdef DUMP_ATOMS
     JS_DumpAtoms(ctx->rt);
@@ -5902,6 +5934,9 @@ static JSValue JS_NewObjectFromShape(JSContext *ctx, JSShape *sh, JSClassID clas
     p->has_immutable_prototype = 0;
     p->tmp_mark = 0;
     p->is_HTMLDDA = 0;
+#ifdef CONFIG_STORAGE
+    p->storage_record = NULL;
+#endif
     p->weakref_count = 0;
     p->u.opaque = NULL;
     p->shape = sh;
@@ -6376,6 +6411,13 @@ static JSAutoInitIDEnum js_autoinit_get_id(JSProperty *pr)
 
 static void js_autoinit_free(JSRuntime *rt, JSProperty *pr)
 {
+#ifdef CONFIG_STORAGE
+    if (js_autoinit_get_id(pr) == JS_AUTOINIT_ID_STORAGE) {
+        StorageRef *ref = pr->u.init->opaque;
+        JS_FreeValueRT(rt, ref->owner);
+        js_free_rt(rt, ref);
+    }
+#endif
     JS_FreeContext(js_autoinit_get_realm(pr));
     js_free_rt(rt, pr->u.init);
 }
@@ -6383,6 +6425,10 @@ static void js_autoinit_free(JSRuntime *rt, JSProperty *pr)
 static void js_autoinit_mark(JSRuntime *rt, JSProperty *pr,
                              JS_MarkFunc *mark_func)
 {
+#ifdef CONFIG_STORAGE
+    if (js_autoinit_get_id(pr) == JS_AUTOINIT_ID_STORAGE)
+        JS_MarkValue(rt, ((StorageRef *)pr->u.init->opaque)->owner, mark_func);
+#endif
     mark_func(rt, &js_autoinit_get_realm(pr)->header);
 }
 
@@ -7128,6 +7174,13 @@ static void JS_RunGCInternal(JSRuntime *rt, BOOL remove_weak_objects)
 
 void JS_RunGC(JSRuntime *rt)
 {
+#ifdef CONFIG_STORAGE
+    struct list_head *el;
+    list_for_each(el, &rt->context_list) {
+        JSContext *ctx = list_entry(el, JSContext, link);
+        if (ctx->storage_list) ctx->storage_gc_pending = TRUE;
+    }
+#endif
     JS_RunGCInternal(rt, TRUE);
 }
 
@@ -8476,6 +8529,9 @@ static JSAutoInitFunc *js_autoinit_func_table[] = {
     js_instantiate_prototype, /* JS_AUTOINIT_ID_PROTOTYPE */
     js_module_ns_autoinit, /* JS_AUTOINIT_ID_MODULE_NS */
     JS_InstantiateFunctionListItem2, /* JS_AUTOINIT_ID_PROP */
+#ifdef CONFIG_STORAGE
+    storage_load_ref,
+#endif
 };
 
 /* warning: 'prs' is reallocated after it */
@@ -11129,8 +11185,10 @@ static int JS_DefineAutoInitProperty(JSContext *ctx, JSValueConst this_obj,
         return -1;
     /* Specialized CreateProperty */
     pr = add_property(ctx, p, prop, (flags & JS_PROP_C_W_E) | JS_PROP_AUTOINIT);
-    if (unlikely(!pr))
+    if (unlikely(!pr)) {
+        js_free(ctx, init);
         return -1;
+    }
     pr->u.init = init;
     init->realm_and_id = (uintptr_t)JS_DupContext(ctx);
     assert((init->realm_and_id & 3) == 0);
@@ -66598,3 +66656,7 @@ __exception int JS_GetPropertyLength(JSContext *ctx, int64_t *length, JSValueCon
 {
     return js_get_length64(ctx, length, obj);
 }
+
+#ifdef CONFIG_STORAGE
+#include "storage/quickjs-storage.c"
+#endif

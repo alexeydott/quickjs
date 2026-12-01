@@ -42,6 +42,9 @@
 
 #include "cutils.h"
 #include "quickjs-libc.h"
+#ifdef CONFIG_STORAGE
+#include "storage/quickjs-storage.h"
+#endif
 
 extern const uint8_t qjsc_repl[];
 extern const uint32_t qjsc_repl_size;
@@ -69,6 +72,12 @@ static int eval_buf(JSContext *ctx, const void *buf, int buf_len,
     } else {
         val = JS_Eval(ctx, buf, buf_len, filename, eval_flags);
     }
+#ifdef CONFIG_STORAGE
+    if (!JS_IsException(val) && JS_StorageCheckpoint(ctx, 0) < 0) {
+        JS_FreeValue(ctx, val);
+        val = JS_EXCEPTION;
+    }
+#endif
     if (JS_IsException(val)) {
         js_std_dump_error(ctx);
         ret = -1;
@@ -114,6 +123,12 @@ static JSContext *JS_NewCustomContext(JSRuntime *rt)
     ctx = JS_NewContext(rt);
     if (!ctx)
         return NULL;
+#ifdef CONFIG_STORAGE
+    if (JS_InstallStorage(ctx) < 0) {
+        JS_FreeContext(ctx);
+        return NULL;
+    }
+#endif
     /* system modules */
     js_init_module_std(ctx, "std");
     js_init_module_os(ctx, "os");
@@ -545,6 +560,12 @@ int main(int argc, char **argv)
         js_std_loop(ctx);
     }
 
+#ifdef CONFIG_STORAGE
+    if (JS_StorageCheckpoint(ctx, 1) < 0) {
+        js_std_dump_error(ctx);
+        goto fail;
+    }
+#endif
     if (dump_memory) {
         JSMemoryUsage stats;
         JS_ComputeMemoryUsage(rt, &stats);
@@ -580,6 +601,9 @@ int main(int argc, char **argv)
     }
     return 0;
  fail:
+#ifdef CONFIG_STORAGE
+    if (JS_StorageCheckpoint(ctx, 1) < 0) js_std_dump_error(ctx);
+#endif
     js_std_free_handlers(rt);
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);

@@ -76,6 +76,9 @@ typedef sig_t sighandler_t;
 #include "cutils.h"
 #include "list.h"
 #include "quickjs-libc.h"
+#ifdef CONFIG_STORAGE
+#include "storage/quickjs-storage.h"
+#endif
 
 #if !defined(PATH_MAX)
 #define PATH_MAX 4096
@@ -3746,7 +3749,9 @@ static void *worker_func(void *opaque)
     JS_FreeValue(ctx, val);
 
     js_std_loop(ctx);
-
+#ifdef CONFIG_STORAGE
+    if (JS_StorageCheckpoint(ctx, 1) < 0) js_std_dump_error(ctx);
+#endif
     JS_FreeContext(ctx);
     js_std_free_handlers(rt);
     JS_FreeRuntime(rt);
