@@ -750,6 +750,19 @@ typedef enum JSFunctionKindEnum {
     JS_FUNC_ASYNC_GENERATOR = (JS_FUNC_GENERATOR | JS_FUNC_ASYNC),
 } JSFunctionKindEnum;
 
+#ifdef CONFIG_DEBUGGER
+/* Shared by all instrumented bytecode of a compilation, including closures
+   that survive their top-level bytecode. Owns no JS values or contexts. */
+typedef struct JSDebuggerSource {
+    size_t ref_count;
+    uint64_t id;
+    uint64_t published_generation;
+    JSAtom filename;
+    uint32_t count;
+    JSDebuggerPosition positions[];
+} JSDebuggerSource;
+#endif
+
 typedef struct JSFunctionBytecode {
     JSGCObjectHeader header; /* must come first */
     uint8_t js_mode;
@@ -786,8 +799,7 @@ typedef struct JSFunctionBytecode {
     int cpool_count;
     int closure_var_count;
 #ifdef CONFIG_DEBUGGER
-    uint64_t debug_source_id;
-    uint64_t debug_source_generation;
+    JSDebuggerSource *debug_source;
 #endif
     struct {
         /* debug info, move to separate structure to save memory? */
@@ -18592,13 +18604,32 @@ static inline void js_debugger_dispatch(JSContext *ctx, JSFunctionBytecode *b,
     }
 }
 
+static void js_debugger_notify_source(JSContext *ctx, JSDebuggerSource *source)
+{
+    if (ctx->debugger_enabled && ctx->debugger_source &&
+        !ctx->rt->debugger_inspection_depth &&
+        source->published_generation != ctx->debugger_generation) {
+        source->published_generation = ctx->debugger_generation;
+        ctx->debugger_source(ctx, source->id, source->filename,
+                             source->positions, source->count);
+    }
+}
+
 static void js_debugger_position(JSContext *ctx, JSFunctionBytecode *b,
                                  JSStackFrame *sf, const uint8_t *pc, uint32_t kind)
 {
     JSRuntime *rt = ctx->rt;
+    JSDebuggerSource *source = b->debug_source;
     JSDebuggerStop stop = { ctx, sf, rt->debugger_stop };
+
+    js_debugger_notify_source(ctx, source);
+    /* OnSource can disable the debugger or replace its handlers. */
+    if (!ctx->debugger_enabled || !ctx->debugger_position ||
+        (ctx->debugger_source && source->published_generation != ctx->debugger_generation))
+        return;
+
     rt->debugger_stop = &stop;
-    ctx->debugger_position(ctx, b->debug_source_id, b->debug.filename,
+    ctx->debugger_position(ctx, source->id, source->filename,
                            get_u32(pc), get_u32(pc + 4), kind, pc);
     rt->debugger_stop = stop.prev;
 }
@@ -21621,8 +21652,9 @@ static JSValue JS_CallInternal(JSContext *caller_ctx, JSValueConst func_obj,
         CASE(OP_debug_point):
         CASE(OP_debug_break):
 #ifdef CONFIG_DEBUGGER
-            if (ctx->debugger_enabled && b->debug_source_id &&
-                ctx->debugger_position && !rt->debugger_inspection_depth) {
+            if (ctx->debugger_enabled && b->debug_source &&
+                (ctx->debugger_source || ctx->debugger_position) &&
+                !rt->debugger_inspection_depth) {
                 uint32_t kind = opcode == OP_debug_break ?
                     JS_DEBUGGER_STATEMENT : JS_DEBUGGER_POINT;
                 js_debugger_position(ctx, b, sf, pc, kind);
@@ -38315,6 +38347,12 @@ static void free_function_bytecode(JSRuntime *rt, JSFunctionBytecode *b)
     if (b->realm)
         JS_FreeContext(b->realm);
 
+#ifdef CONFIG_DEBUGGER
+    if (b->debug_source && --b->debug_source->ref_count == 0) {
+        JS_FreeAtomRT(rt, b->debug_source->filename);
+        js_free_rt(rt, b->debug_source);
+    }
+#endif
     JS_FreeAtomRT(rt, b->func_name);
     if (b->has_debug) {
         JS_FreeAtomRT(rt, b->debug.filename);
@@ -39175,43 +39213,39 @@ static JSValue JS_EvalFunctionInternal(JSContext *ctx, JSValue fun_obj,
 
 #ifdef CONFIG_DEBUGGER
 static int js_debugger_collect_positions(JSContext *ctx, JSFunctionBytecode *b,
-                                         uint64_t source_id, DynBuf *positions)
+                                         DynBuf *positions)
 {
-    int i;
+    int offset, size, i;
 
     if (js_check_stack_overflow(ctx->rt, 0)) {
         JS_ThrowStackOverflow(ctx);
         return -1;
     }
-    if (!b->debug_points)
+    if (!b->debug_points || b->debug_source)
         return 0;
-    b->debug_source_id = source_id;
-    if (positions) {
-        int offset, size;
-        for (offset = 0; offset < b->byte_code_len; offset += size) {
-            const uint8_t *pc = b->byte_code_buf + offset;
-            int op = *pc;
-            if (op >= OP_COUNT || (size = short_opcode_info(op).size) <= 0 ||
-                size > b->byte_code_len - offset) {
-                JS_ThrowInternalError(ctx, "invalid debug bytecode");
+    for (offset = 0; offset < b->byte_code_len; offset += size) {
+        const uint8_t *pc = b->byte_code_buf + offset;
+        int op = *pc;
+        if (op >= OP_COUNT || (size = short_opcode_info(op).size) <= 0 ||
+            size > b->byte_code_len - offset) {
+            JS_ThrowInternalError(ctx, "invalid debug bytecode");
+            return -1;
+        }
+        if (op == OP_debug_point || op == OP_debug_break) {
+            JSDebuggerPosition entry = {
+                get_u32(pc + 1), get_u32(pc + 5),
+                op == OP_debug_break ? JS_DEBUGGER_STATEMENT : JS_DEBUGGER_POINT,
+            };
+            if (dbuf_put(positions, (const uint8_t *)&entry, sizeof(entry))) {
+                JS_ThrowOutOfMemory(ctx);
                 return -1;
-            }
-            if (op == OP_debug_point || op == OP_debug_break) {
-                JSDebuggerPosition entry = {
-                    get_u32(pc + 1), get_u32(pc + 5),
-                    op == OP_debug_break ? JS_DEBUGGER_STATEMENT : JS_DEBUGGER_POINT,
-                };
-                if (dbuf_put(positions, (const uint8_t *)&entry, sizeof(entry))) {
-                    JS_ThrowOutOfMemory(ctx);
-                    return -1;
-                }
             }
         }
     }
     for (i = 0; i < b->cpool_count; i++) {
         JSValue item = b->cpool[i];
         if (JS_VALUE_GET_TAG(item) == JS_TAG_FUNCTION_BYTECODE &&
-            js_debugger_collect_positions(ctx, JS_VALUE_GET_PTR(item), source_id, positions))
+            js_debugger_collect_positions(ctx, JS_VALUE_GET_PTR(item), positions))
             return -1;
     }
     return 0;
@@ -39227,14 +39261,64 @@ static int js_debugger_compare_positions(const void *a, const void *b, void *opa
     return (int)left->kind - (int)right->kind;
 }
 
+/* Collection has validated the same tree and the map is now complete. */
+static void js_debugger_attach_source(JSFunctionBytecode *b, JSDebuggerSource *source)
+{
+    int i;
+
+    if (!b->debug_points || b->debug_source)
+        return;
+    b->debug_source = source;
+    source->ref_count++;
+    for (i = 0; i < b->cpool_count; i++) {
+        JSValue item = b->cpool[i];
+        if (JS_VALUE_GET_TAG(item) == JS_TAG_FUNCTION_BYTECODE)
+            js_debugger_attach_source(JS_VALUE_GET_PTR(item), source);
+    }
+}
+
+static JSDebuggerSource *js_debugger_create_source(JSContext *ctx, JSFunctionBytecode *b)
+{
+    JSDebuggerSource *source = NULL;
+    DynBuf points;
+    JSDebuggerPosition *entries;
+    size_t count, i, unique = 0;
+
+    js_dbuf_init(ctx, &points);
+    if (js_debugger_collect_positions(ctx, b, &points))
+        goto done;
+    entries = (JSDebuggerPosition *)points.buf;
+    count = points.size / sizeof(*entries);
+    if (count > 1)
+        rqsort(entries, count, sizeof(*entries), js_debugger_compare_positions, NULL);
+    for (i = 0; i < count; i++) {
+        if (!unique || js_debugger_compare_positions(&entries[unique - 1], &entries[i], NULL))
+            entries[unique++] = entries[i];
+    }
+    if (unique > UINT32_MAX || unique > (SIZE_MAX - sizeof(*source)) / sizeof(*entries)) {
+        JS_ThrowOutOfMemory(ctx);
+        goto done;
+    }
+    source = js_malloc(ctx, sizeof(*source) + unique * sizeof(*entries));
+    if (!source)
+        goto done;
+    source->ref_count = 0;
+    source->id = ++ctx->rt->debugger_source_counter;
+    source->published_generation = 0;
+    source->filename = JS_DupAtom(ctx, b->debug.filename);
+    source->count = unique;
+    if (unique)
+        memcpy(source->positions, entries, unique * sizeof(*entries));
+    js_debugger_attach_source(b, source);
+ done:
+    dbuf_free(&points);
+    return source;
+}
+
 static int js_debugger_publish_source(JSValueConst root)
 {
     JSFunctionBytecode *b;
-    JSContext *ctx;
-    uint64_t source_id;
-    BOOL publish;
-    DynBuf points;
-    int ret;
+    JSDebuggerSource *source;
 
     if (JS_VALUE_GET_TAG(root) == JS_TAG_MODULE) {
         JSModuleDef *m = JS_VALUE_GET_PTR(root);
@@ -39243,34 +39327,18 @@ static int js_debugger_publish_source(JSValueConst root)
     if (JS_VALUE_GET_TAG(root) != JS_TAG_FUNCTION_BYTECODE)
         return 0;
     b = JS_VALUE_GET_PTR(root);
-    ctx = b->realm;
-    if (!b->debug_points || !ctx->debugger_enabled ||
-        (!ctx->debugger_source && !ctx->debugger_position) ||
-        ctx->rt->debugger_inspection_depth)
+    if (!b->debug_points)
         return 0;
 
-    publish = ctx->debugger_source && b->debug_source_generation != ctx->debugger_generation;
-    source_id = b->debug_source_id;
-    if (source_id && !publish)
-        return 0;
-    if (!source_id)
-        source_id = ++ctx->rt->debugger_source_counter;
-    js_dbuf_init(ctx, &points);
-    ret = js_debugger_collect_positions(ctx, b, source_id, publish ? &points : NULL);
-    if (!ret && publish) {
-        JSDebuggerPosition *entries = (JSDebuggerPosition *)points.buf;
-        size_t count = points.size / sizeof(*entries), i, unique = 0;
-        if (count > 1)
-            rqsort(entries, count, sizeof(*entries), js_debugger_compare_positions, NULL);
-        for (i = 0; i < count; i++) {
-            if (!unique || js_debugger_compare_positions(&entries[unique - 1], &entries[i], NULL))
-                entries[unique++] = entries[i];
-        }
-        b->debug_source_generation = ctx->debugger_generation;
-        ctx->debugger_source(ctx, source_id, b->debug.filename, entries, unique);
-    }
-    dbuf_free(&points);
-    return ret;
+    /* Prepare even while detached, so a surviving handler can publish the
+       full map if the top-level bytecode is gone when the debugger attaches. */
+    source = b->debug_source;
+    if (!source)
+        source = js_debugger_create_source(b->realm, b);
+    if (!source)
+        return -1;
+    js_debugger_notify_source(b->realm, source);
+    return 0;
 }
 #endif
 
@@ -66972,14 +67040,15 @@ int JS_DebuggerGetFrame(JSContext *ctx, int stack_index, uint64_t *frame_id,
     if (!b->has_debug)
         return 0;
 
-    *source_id = b->debug_source_id;
+    if (b->debug_source)
+        *source_id = b->debug_source->id;
     *file_name = b->debug.filename;
     pc = sf->debug_pc;
     if (!pc && sf->cur_pc && sf->cur_pc > b->byte_code_buf)
         pc = sf->cur_pc - 1;
     if (!pc || pc < b->byte_code_buf || pc >= b->byte_code_buf + b->byte_code_len)
         return 0;
-    if (b->debug_source_id) {
+    if (b->debug_source) {
         debugger_find_scope(b, pc, &position_line, &position_column);
         if (*pc == OP_debug_point || *pc == OP_debug_break) {
             *line = position_line;
