@@ -2356,14 +2356,14 @@ void JS_SetRuntimeOpaque(JSRuntime *rt, void *opaque)
 /* default memory allocation functions with memory limitation */
 static size_t js_def_malloc_usable_size(const void *ptr)
 {
-#if defined(__APPLE__)
+#if defined(QJS_HOST_MALLOC_USABLE_SIZE)
+    return QJS_HOST_MALLOC_USABLE_SIZE((void *)ptr);
+#elif defined(__APPLE__)
     return malloc_size(ptr);
 #elif defined(_WIN32)
     return _msize((void *)ptr);
 #elif defined(__EMSCRIPTEN__)
     return 0;
-#elif defined(__linux__) || defined(__GLIBC__)
-    return malloc_usable_size((void *)ptr);
 #else
     /* change this to `return 0;` if compilation fails */
     return malloc_usable_size((void *)ptr);

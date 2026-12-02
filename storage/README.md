@@ -24,8 +24,9 @@ zero-length text field reads as null. See the [original Storage API](https://git
 and [DyBase license](dybase/LICENSE.txt).
 
 The Delphi build defines `QUICKJS_PASCAL` and resolves the backend's C ABI
-from the optional architecture-matched Windows DLL. Each context installs the
-module explicitly. A database caches materialized JavaScript records by OID.
+from the optional architecture-matched Windows DLL or Linux shared library.
+Each context installs the module explicitly. A database caches materialized
+JavaScript records by OID.
 Writable databases checkpoint pending edits after a collection, replace stored
 links with lazy properties, and release cache-only records. Explicit close
 commits edits, resolves outstanding object links and closes the file. Iterators
